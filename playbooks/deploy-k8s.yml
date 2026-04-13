@@ -1,0 +1,110 @@
+---
+- name: Deploy the Zabbix stack to Kubernetes
+  hosts: localhost
+  gather_facts: false
+  vars:
+    rendered_manifest_dir: "{{ playbook_dir }}/../build"
+    rendered_manifests:
+      - src: "{{ playbook_dir }}/../templates/zabbix-stack.yaml.j2"
+        dest: "{{ rendered_manifest_dir }}/zabbix-stack.yaml"
+      - src: "{{ playbook_dir }}/../templates/lab-agents.yaml.j2"
+        dest: "{{ rendered_manifest_dir }}/lab-agents.yaml"
+    rollout_targets:
+      - deployment/postgres
+      - deployment/zabbix-server
+      - deployment/zabbix-web
+      - deployment/lab-agent-1
+      - deployment/lab-agent-2
+      - deployment/lab-agent-3
+  tasks:
+    - name: Ensure a Kubernetes context is configured
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - config
+          - current-context
+      changed_when: false
+
+    - name: Detect the cluster pod CIDR for passive Zabbix checks
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - get
+          - nodes
+          - -o
+          - jsonpath={.items[0].spec.podCIDR}
+      register: pod_cidr_result
+      changed_when: false
+
+    - name: Derive the effective agent allow-list
+      ansible.builtin.set_fact:
+        zabbix_agent_allowed_sources_effective: >-
+          {{
+            zabbix_agent_allowed_sources
+            if zabbix_agent_allowed_sources | length > 0
+            else (
+              pod_cidr_result.stdout
+              if pod_cidr_result.stdout | length > 0
+              else '0.0.0.0/0'
+            )
+          }}
+
+    - name: Create the local manifest build directory
+      ansible.builtin.file:
+        path: "{{ rendered_manifest_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Render Kubernetes manifests from templates
+      ansible.builtin.template:
+        src: "{{ item.src }}"
+        dest: "{{ item.dest }}"
+        mode: "0644"
+      loop: "{{ rendered_manifests }}"
+      loop_control:
+        label: "{{ item.dest | basename }}"
+
+    - name: Apply rendered manifests to the cluster
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - apply
+          - -f
+          - "{{ item.dest }}"
+      register: kubectl_apply_result
+      changed_when: "' created' in kubectl_apply_result.stdout or ' configured' in kubectl_apply_result.stdout"
+      loop: "{{ rendered_manifests }}"
+      loop_control:
+        label: "{{ item.dest | basename }}"
+
+    - name: Wait for the namespace to become active
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - wait
+          - --for=jsonpath={.status.phase}=Active
+          - "namespace/{{ zabbix_namespace }}"
+          - --timeout=120s
+      changed_when: false
+
+    - name: Wait for all deployments to become ready
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - rollout
+          - status
+          - "{{ item }}"
+          - -n
+          - "{{ zabbix_namespace }}"
+          - --timeout=600s
+      changed_when: false
+      loop: "{{ rollout_targets }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Display the default Zabbix web endpoint
+      ansible.builtin.debug:
+        msg: >-
+          Zabbix Web is exposed through NodePort {{ zabbix_web_nodeport }}.
+          If minikube node IPs are not reachable from the host, use:
+          minikube service zabbix-web --url -n {{ zabbix_namespace }}.

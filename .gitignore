@@ -1,0 +1,10 @@
+build/
+.venv/
+__pycache__/
+*.retry
+.ansible/
+.codex
+.cache/
+collections/ansible_collections/
+.kube/
+.minikube/

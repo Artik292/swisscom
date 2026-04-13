@@ -1,0 +1,15 @@
+---
+- name: Remove the Zabbix lab from Kubernetes
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Delete the namespace and all deployed objects
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - delete
+          - namespace
+          - "{{ zabbix_namespace }}"
+          - --ignore-not-found=true
+      register: destroy_result
+      changed_when: destroy_result.stdout | length > 0

@@ -1,0 +1,140 @@
+---
+- name: Configure Zabbix objects and alerting
+  hosts: localhost
+  gather_facts: false
+  vars:
+    provided_zabbix_api_host: "{{ zabbix_api_host | default('') }}"
+    zabbix_port_forward_pid_file: "{{ playbook_dir }}/../build/zabbix-api-port-forward.pid"
+  tasks:
+    - name: Start a local port-forward to the Zabbix web service when the API host is not set explicitly
+      ansible.builtin.shell: >-
+        nohup kubectl port-forward
+        --address 127.0.0.1
+        -n {{ zabbix_namespace }}
+        service/zabbix-web
+        {{ zabbix_api_local_port }}:8080
+        > {{ playbook_dir }}/../build/zabbix-api-port-forward.log 2>&1
+        & echo $! > {{ zabbix_port_forward_pid_file }}
+      args:
+        executable: /bin/bash
+      changed_when: false
+      when: provided_zabbix_api_host | length == 0
+
+    - name: Derive the effective Zabbix API endpoint
+      ansible.builtin.set_fact:
+        zabbix_api_host_effective: >-
+          {{
+            provided_zabbix_api_host
+            if provided_zabbix_api_host | length > 0
+            else '127.0.0.1'
+          }}
+        zabbix_api_port_effective: >-
+          {{
+            zabbix_api_port
+            if provided_zabbix_api_host | length > 0
+            else zabbix_api_local_port
+          }}
+
+    - name: Wait until the Zabbix API is ready
+      ansible.builtin.uri:
+        url: "http://{{ zabbix_api_host_effective }}:{{ zabbix_api_port_effective }}/api_jsonrpc.php"
+        method: POST
+        headers:
+          Content-Type: application/json-rpc
+        body_format: json
+        body:
+          jsonrpc: "2.0"
+          method: apiinfo.version
+          params: []
+          id: 1
+        status_code: 200
+        return_content: true
+      register: zabbix_api_ready
+      retries: 40
+      delay: 10
+      until: zabbix_api_ready.json.result is defined
+
+    - name: Create hosts, items, and triggers in Zabbix
+      vars:
+        ansible_network_os: community.zabbix.zabbix
+        ansible_connection: httpapi
+        ansible_httpapi_port: "{{ zabbix_api_port_effective }}"
+        ansible_httpapi_use_ssl: false
+        ansible_httpapi_validate_certs: false
+        ansible_zabbix_url_path: "{{ zabbix_api_url_path }}"
+        ansible_host: "{{ zabbix_api_host_effective }}"
+        ansible_user: "{{ zabbix_admin_user }}"
+        ansible_httpapi_pass: "{{ zabbix_admin_password }}"
+      block:
+        - name: Ensure the monitored host group exists
+          community.zabbix.zabbix_group:
+            state: present
+            host_groups:
+              - "{{ zabbix_host_group }}"
+
+        - name: Register monitored agent hosts
+          community.zabbix.zabbix_host:
+            host_name: "{{ item.name }}"
+            visible_name: "{{ item.name }}"
+            description: "Simulated monitored endpoint running as a Kubernetes deployment."
+            host_groups:
+              - "{{ zabbix_host_group }}"
+            status: enabled
+            interfaces:
+              - type: 1
+                main: 1
+                useip: 0
+                ip: ""
+                dns: "{{ item.name }}.{{ zabbix_namespace }}.svc.cluster.local"
+                port: "10050"
+            tags:
+              - tag: environment
+                value: lab
+              - tag: source
+                value: kubernetes
+              - tag: monitor_type
+                value: zabbix-agent2
+            state: present
+          loop: "{{ zabbix_agent_pods }}"
+          loop_control:
+            label: "{{ item.name }}"
+
+        - name: Create resource items for every monitored host
+          community.zabbix.zabbix_item:
+            name: "{{ item.1.name }}"
+            host_name: "{{ item.0.name }}"
+            params:
+              type: zabbix_agent
+              key: "{{ item.1.key }}"
+              value_type: "{{ item.1.value_type }}"
+              interval: "{{ item.1.interval }}"
+              units: "{{ item.1.units }}"
+              interface:
+                main: true
+            state: present
+          loop: "{{ zabbix_agent_pods | product(zabbix_items) | list }}"
+          loop_control:
+            label: "{{ item.0.name }} -> {{ item.1.key }}"
+
+        - name: Create trigger-based alerts for every monitored host
+          community.zabbix.zabbix_trigger:
+            name: "{{ item.1.name }}"
+            host_name: "{{ item.0.name }}"
+            desc: "{{ item.1.description }}"
+            params:
+              severity: "{{ item.1.priority }}"
+              expression: "{{ item.1.expression | replace('%HOST%', item.0.name) }}"
+              manual_close: true
+              enabled: true
+            state: present
+          loop: "{{ zabbix_agent_pods | product(zabbix_triggers) | list }}"
+          loop_control:
+            label: "{{ item.0.name }} -> {{ item.1.name }}"
+
+    - name: Stop the temporary Zabbix API port-forward
+      ansible.builtin.shell: "kill $(cat {{ zabbix_port_forward_pid_file }})"
+      args:
+        executable: /bin/bash
+      changed_when: false
+      failed_when: false
+      when: provided_zabbix_api_host | length == 0

@@ -1,0 +1,61 @@
+---
+zabbix_namespace: zabbix
+
+zabbix_postgres_image: postgres:16-alpine
+zabbix_server_image: zabbix/zabbix-server-pgsql:ubuntu-7.0-latest
+zabbix_web_image: zabbix/zabbix-web-nginx-pgsql:ubuntu-7.0-latest
+zabbix_agent_image: zabbix/zabbix-agent2:ubuntu-7.0-latest
+
+zabbix_web_nodeport: 30080
+zabbix_api_port: "{{ zabbix_web_nodeport }}"
+zabbix_api_host: ""
+zabbix_api_url_path: ""
+zabbix_api_local_port: 38080
+
+zabbix_db_name: zabbix
+zabbix_db_user: zabbix
+zabbix_db_password: zabbix
+
+zabbix_admin_user: Admin
+zabbix_admin_password: zabbix
+zabbix_timezone: Europe/Riga
+
+zabbix_host_group: Simulated network endpoints
+
+zabbix_agent_allowed_sources: ""
+
+zabbix_agent_pods:
+  - name: lab-agent-1
+  - name: lab-agent-2
+  - name: lab-agent-3
+
+zabbix_items:
+  - name: CPU load (1m)
+    key: system.cpu.load[percpu,avg1]
+    value_type: numeric_float
+    interval: 30s
+    units: load
+  - name: Memory utilization
+    key: vm.memory.size[pused]
+    value_type: numeric_float
+    interval: 30s
+    units: "%"
+  - name: Root filesystem used
+    key: vfs.fs.size[/,pused]
+    value_type: numeric_float
+    interval: 60s
+    units: "%"
+
+zabbix_triggers:
+  - name: High CPU load
+    expression: avg(/%HOST%/system.cpu.load[percpu,avg1],5m)>1
+    priority: high
+    description: CPU load stayed above 1.0 for five minutes.
+  - name: High memory utilization
+    expression: min(/%HOST%/vm.memory.size[pused],5m)>70
+    priority: average
+    description: Memory utilization stayed above 70% for five minutes.
+  - name: Root filesystem usage is high
+    expression: last(/%HOST%/vfs.fs.size[/,pused])>80
+    priority: average
+    description: Root filesystem usage exceeded 80%.
